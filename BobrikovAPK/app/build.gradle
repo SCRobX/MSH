@@ -1,0 +1,12 @@
+plugins { id 'com.android.application' }
+android {
+  namespace 'com.bobrikov.escape'
+  compileSdk 34
+  defaultConfig { applicationId 'com.bobrikov.escape'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+}
+dependencies { implementation 'androidx.webkit:webkit:1.8.0' }
+// библиотеки скачиваются при сборке, в готовом APK интернет не нужен
+tasks.register('fetchLibs') { doLast {
+  ['three.min.js':'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js', 'GLTFLoader.js':'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js'].each { n, u -> def f = file("src/main/assets/$n"); if (!f.exists()) f.bytes = new URL(u).bytes }
+} }
+preBuild.dependsOn 'fetchLibs'
