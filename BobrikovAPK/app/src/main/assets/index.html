@@ -1788,4 +1788,129 @@ if(matchMedia('(pointer:coarse)').matches){
 }
 </script>
 <script>document.addEventListener('visibilitychange',()=>{try{K={};if(ac)document.hidden?ac.suspend():ac.resume()}catch(e){}});</script>
+<script>
+/* сеть: MQTT поверх WebSocket, три запасных сервера, без внешних библиотек */
+(()=>{
+const URLS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081/mqtt'];
+const enc=new TextEncoder(),dec=new TextDecoder(),str=s=>{const b=enc.encode(s);return[b.length>>8,b.length&255,...b]};
+function pkt(type,body){const h=[type];let n=body.length;do{let d=n%128;n=n/128|0;h.push(n?d|128:d)}while(n);return new Uint8Array([...h,...body])}
+function mqtt(url,topic,ready,msg,dead){const ws=new WebSocket(url,'mqtt');ws.binaryType='arraybuffer';let buf=[],ok=false,ping;
+ const send=(t,b)=>ws.readyState==1&&ws.send(pkt(t,b)),timer=setTimeout(()=>ws.close(),7000);
+ ws.onopen=()=>send(0x10,[...str('MQTT'),4,2,0,30,...str('bb'+Math.random().toString(36).slice(2,12))]);
+ ws.onmessage=e=>{for(const x of new Uint8Array(e.data))buf.push(x);
+  for(;;){let n=0,m=1,i=1,d;do{if(i>=buf.length)return;d=buf[i++];n+=(d&127)*m;m*=128}while(d&128);if(buf.length<i+n)return;
+   const p=buf.splice(0,i+n),t=p[0]>>4;
+   if(t==2)send(0x82,[0,1,...str(topic),0]);
+   if(t==9&&!ok){ok=true;clearTimeout(timer);ping=setInterval(()=>send(0xc0,[]),20000);ready()}
+   if(t==3){const l=p[i]*256+p[i+1];try{msg(JSON.parse(dec.decode(new Uint8Array(p.slice(i+2+l)))))}catch(err){console.error(err)}}}};
+ ws.onclose=()=>{clearTimeout(timer);clearInterval(ping);dead(ok)};
+ return{pub:(to,o)=>send(0x30,[...str(to),...enc.encode(JSON.stringify(o))]),close:()=>{ws.onclose=null;clearInterval(ping);clearTimeout(timer);ws.close()}}}
+class Em{constructor(){this.h={}}on(n,f){this.h[n]=f}emit(n,a){this.h[n]&&this.h[n](a)}}
+window.Peer=class extends Em{
+ constructor(id){super();this.id=id;this.cid=Math.random().toString(36).slice(2,10);this.links=[];this.conns={};
+  this.beat=setInterval(()=>{for(const c of Object.values(this.conns)){if(!c.open)continue;if(Date.now()-c.seen>15000)c.drop();else c.raw('hb')}},3000);
+  if(id){let failed=0,opened=false;URLS.forEach(u=>{const l=mqtt(u,id+'/h',()=>{if(!opened){opened=true;this.emit('open')}},m=>this.host(l,m),()=>{if(++failed==URLS.length)this.emit('error',{type:'нет связи с серверами'})});this.links.push(l)})}
+  else setTimeout(()=>this.emit('open'),0)}
+ conn(key,link,to){const c=new Em();c.open=false;c.seen=Date.now();
+  c.raw=(t,d)=>link().pub(to,{c:this.cid,t,d});c.send=d=>c.raw('d',d);
+  c.drop=()=>{if(!this.conns[key])return;delete this.conns[key];c.open=false;c.emit('close')};
+  c.close=()=>{c.raw('bye');c.drop()};return this.conns[key]=c}
+ host(l,m){let c=this.conns[m.c];
+  if(m.t=='hi'&&!c){c=this.conn(m.c,()=>l,this.id+'/c/'+m.c);this.emit('connection',c);if(!this.conns[m.c])return;c.open=true;c.raw('ok');c.emit('open');return}
+  if(!c)return;c.seen=Date.now();if(m.t=='d')c.emit('data',m.d);if(m.t=='bye')c.drop()}
+ connect(room){let link,i=0,any=false;const c=this.conn('host',()=>link,room+'/h');
+  const next=()=>{if(this.dead||c.open)return;if(link)link.close();
+   if(i>=URLS.length){this.emit('error',{type:any?'комната не найдена, проверьте код':'нет связи с серверами'});return}
+   let wait;const l=link=mqtt(URLS[i++],room+'/c/'+this.cid,()=>{any=true;c.raw('hi');wait=setTimeout(next,4000)},
+    m=>{c.seen=Date.now();if(m.t=='ok'){clearTimeout(wait);c.open=true}if(m.t=='d')c.emit('data',m.d);if(m.t=='bye')c.drop()},
+    ok=>{clearTimeout(wait);if(c.open)c.drop();else next()});this.links.push(l)};
+  next();return c}
+ destroy(){this.dead=true;clearInterval(this.beat);Object.values(this.conns).forEach(c=>c.open&&c.raw('bye'));setTimeout(()=>this.links.forEach(l=>l.close()),200)}
+};
+})();
+</script>
+<script>
+/* ===== КООП: до 5 выживших + 1 монстр ===== */
+(()=>{
+const PRE='bobrik-coop-',COL=[0x3b82f6,0x22c55e,0xeab308,0xec4899,0xf97316];
+let peer,host=false,conns=[],me=0,nid=1,players={},C=false,role='s',t0=0,rocks=[],cd={rock:0,hit:0},sprint=false,spr=4,views={},mon=null,over=false;
+const el=(tag,css,txt,p=document.body)=>{const e=document.createElement(tag);e.style.cssText=css;if(txt)e.textContent=txt;p.appendChild(e);return e};
+const BS='margin:5px;padding:12px 16px;font-size:16px;background:#222;color:#eee;border:1px solid #777;border-radius:8px';
+const open=el('button',BS+';position:fixed;right:10px;bottom:10px;z-index:99','👥 Кооп');open.id='coopBtn';
+el('style','','html.p #coopBtn{display:none}',document.head);
+const box=el('div','display:none;position:fixed;inset:0;z-index:998;background:#000e;color:#eee;font:16px sans-serif;text-align:center;overflow:auto;padding:12px');
+const info=el('div','margin:8px;white-space:pre-line','Создайте комнату или введите код друга',box);
+const btn=(txt,fn,p=box)=>{const b=el('button',BS,txt,p);b.onclick=fn;return b};
+const code=el('input',BS+';width:130px;text-transform:uppercase','',box);code.placeholder='Код';code.maxLength=5;
+btn('Создать',()=>connect(true));btn('Войти',()=>connect(false));el('br','','',box);
+btn('Я выживший',()=>send({type:'role',role:'s'}));btn('Я монстр',()=>send({type:'role',role:'m'}));el('br','','',box);
+const go=btn('▶ Начать',()=>{const l=Object.values(players);if(!host)return;if(!l.some(p=>p.role=='m')||!l.some(p=>p.role=='s')){info.textContent='Нужны монстр и хотя бы один выживший';return}all({type:'start'})});go.style.display='none';
+btn('Закрыть',()=>box.style.display='none');
+open.onclick=()=>box.style.display='block';
+function connect(h){if(typeof Peer=='undefined'){info.textContent='Нет интернета: сеть не загрузилась';return}
+ if(peer)peer.destroy();host=h;conns=[];players={};nid=1;
+ const c=h?[...Array(5)].map(()=>'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[R()*32|0]).join(''):code.value.trim().toUpperCase();
+ info.textContent='Подключение…';peer=h?new Peer(PRE+c):new Peer();
+ peer.on('error',e=>info.textContent='Ошибка сети: '+e.type);
+ peer.on('open',()=>{if(h){me=0;code.value=c;players[0]={role:'s',hp:100};go.style.display='';lobby()}else join(peer.connect(PRE+c,{serialization:'json'}))});
+ if(h)peer.on('connection',k=>{k.on('open',()=>{if(Object.keys(players).length>=6||C){k.close();return}k.id_=nid++;conns.push(k);const s=Object.values(players).filter(p=>p.role=='s').length;players[k.id_]={role:s<5?'s':'m',hp:100};k.send({type:'you',id:k.id_});lobby()});
+  k.on('data',m=>hostGot(k.id_,m));k.on('close',()=>{delete players[k.id_];conns=conns.filter(x=>x!==k);lobby()})})}
+function join(k){conns=[k];k.on('data',got);k.on('close',()=>{info.textContent='Связь с хостом потеряна';C=false})}
+function all(m){conns.forEach(k=>k.open&&k.send(m));got(m)}
+function send(m){if(!peer)return;host?hostGot(0,m):conns[0]&&conns[0].open&&conns[0].send(m)}
+function lobby(){all({type:'lobby',players,code:code.value})}
+function hostGot(id,m){const p=players[id];if(!p)return;
+ if(m.type=='role'){if(C)return;const o=Object.entries(players).filter(([i,x])=>i!=id&&x.role==m.role).length;if(o<(m.role=='m'?1:5))p.role=m.role;lobby()}
+ else if(m.type=='st')Object.assign(p,m.s);
+ else if((m.type=='rock'||m.type=='hit')&&p.role=='m')all(m)}
+function got(m){
+ if(m.type=='you')me=m.id;
+ if(m.type=='lobby'){players=m.players;if(players[me])role=players[me].role;info.textContent='Код комнаты: '+m.code+'\n'+Object.entries(players).map(([i,p])=>'Игрок '+(+i+1)+': '+(p.role=='m'?'монстр':'выживший')+(i==me?' (вы)':'')).join('\n')}
+ if(m.type=='players'){players=m.players;mon=Object.values(players).find(p=>p.role=='m')}
+ if(m.type=='start')start();
+ if(m.type=='rock'){const r=new T.Mesh(new T.DodecahedronGeometry(.16),new T.MeshStandardMaterial({color:0x77706a,roughness:1}));r.position.fromArray(m.p);r.v=V(...m.v);sc.add(r);rocks.push(r)}
+ if(m.type=='hit'&&C&&role=='s'&&on&&P.hp>0&&Math.hypot(P.p.x-m.p[0],P.p.z-m.p[2])<1.9)attack();
+ if(m.type=='end'&&C){C=false;ui.style.display=mb.style.display='none';M.visible=true;Object.values(views).forEach(v=>v.visible=false);if(on)end(m.text)}}
+function start(){box.style.display='none';C=true;over=false;t0=Date.now();role=players[me].role;mon=null;spr=4;
+ for(const p of Object.values(players))Object.assign(p,{hp:100,x:undefined});
+ Object.values(views).forEach(v=>sc.remove(v));views={};
+ setMap('school');if(inMenu)leaveMenu();$('go').click();ensureEx();G.EX.school.doors.forEach(d=>setDoor(d,true,true));
+ if(role=='m')P.p.copy(MSPAWN);else P.p.x+=(me%3-1)*.4;
+ M.visible=role!='m';ui.style.display='block';mb.style.display=role=='m'?'block':'none'}
+/* монстром управляет человек, ИИ отключён */
+const _th=think;think=dt=>{if(!C)return _th(dt);if(role=='m'||!mon||mon.x===undefined)return;
+ const ox=M.position.x,oz=M.position.z,k=Math.min(1,dt*12);M.position.x+=(mon.x-ox)*k;M.position.z+=(mon.z-oz)*k;M.rotation.y=mon.yaw+Math.PI;
+ M.moved=Math.hypot(M.position.x-ox,M.position.z-oz);M.spd=M.moved/(dt||1);M.wait=0;animate(dt)};
+const _st=step;step=dt=>{if(!C)return _st(dt);const x=P.p.x,z=P.p.z;
+ if(role=='m'){P.hp=100;P.bat=BAT_MAX}P.t=Math.min(P.t,290);_st(dt);
+ if(role=='m'){const run=sprint&&spr>0,f=run?.7:.1;spr=Math.max(0,Math.min(4,spr+(run?-dt:dt*.5)));const dx=(P.p.x-x)*f,dz=(P.p.z-z)*f;if(!hitW(P.p.x+dx,P.p.z,.3))P.p.x+=dx;if(!hitW(P.p.x,P.p.z+dz,.3))P.p.z+=dz}};
+/* кнопки монстра */
+const mb=el('div','display:none;position:fixed;right:10px;top:22%;z-index:50;touch-action:none');
+const hold=(txt,down,up)=>{const b=el('button',BS+';display:block;width:110px;touch-action:none;user-select:none',txt,mb);b.onpointerdown=e=>{e.preventDefault();down()};b.onpointerup=b.onpointercancel=b.onpointerleave=()=>up&&up();b.ontouchstart=e=>e.stopPropagation();return b};
+const rb=hold('🪨 Камень',()=>{if(cd.rock>0||!on)return;cd.rock=4;const d=V(0,0,-1).applyEuler(cam.rotation);send({type:'rock',p:[P.p.x+d.x*.6,1.6,P.p.z+d.z*.6],v:[d.x*13,d.y*13+2,d.z*13]})});
+hold('🏃 Спринт',()=>sprint=true,()=>sprint=false);
+hold('👊 Удар',()=>{if(cd.hit>0||!on)return;cd.hit=1.5;send({type:'hit',p:[P.p.x,0,P.p.z]})});
+addEventListener('keydown',e=>{if(C&&role=='m'){if(e.code=='KeyR')rb.onpointerdown(e);if(e.code.startsWith('Shift'))sprint=true}});
+addEventListener('keyup',e=>{if(e.code.startsWith('Shift'))sprint=false});
+const ui=el('div','display:none;position:fixed;left:50%;top:4px;transform:translateX(-50%);z-index:50;color:#fff;font:700 15px sans-serif;text-shadow:0 1px 3px #000;pointer-events:none;white-space:nowrap');
+function avatar(i){const g=new T.Group(),m=new T.MeshStandardMaterial({color:COL[i%5],roughness:.8}),skin=new T.MeshStandardMaterial({color:0xc99a74});
+ const add=(geo,mt,y,x=0)=>{const o=new T.Mesh(geo,mt);o.position.set(x,y,0);o.castShadow=true;g.add(o);return o};
+ add(new T.CylinderGeometry(.22,.18,.65,12),m,1.02);add(new T.SphereGeometry(.16,14,10),skin,1.53);
+ g.legs=[-.1,.1].map(x=>{const geo=new T.CylinderGeometry(.075,.065,.7,8);geo.translate(0,-.35,0);return add(geo,m,.7,x)});sc.add(g);return g}
+let last=performance.now(),acc=0;
+setInterval(()=>{const now=performance.now(),dt=Math.min(.1,(now-last)/1000);last=now;if(!C)return;cd.rock-=dt;cd.hit-=dt;
+ rb.textContent=cd.rock>0?'🪨 '+Math.ceil(cd.rock):'🪨 Камень';
+ rocks=rocks.filter(r=>{r.v.y-=9*dt;r.position.addScaledVector(r.v,dt);const q=r.position;
+  if(role=='s'&&on&&P.hp>0&&!P.lock&&q.y<1.8&&Math.hypot(q.x-P.p.x,q.z-P.p.z)<.55){P.hp-=25;P.hurt=3;tone(60,.3,.6);sc.remove(r);return false}
+  if(q.y<.1||solid(q.x,q.z)){sc.remove(r);return false}return true});
+ for(const[i,p]of Object.entries(players)){if(i==me||p.role!='s')continue;const v=views[i]||(views[i]=avatar(+i));v.visible=p.x!==undefined&&p.hp>0&&!p.hide;if(p.x===undefined)continue;
+  const mv=Math.hypot(p.x-v.position.x,p.z-v.position.z);v.position.lerp(V(p.x,0,p.z),.4);v.rotation.y=p.yaw;v.legs.forEach((l,k)=>l.rotation.x=mv>.03?Math.sin(now/90+k*Math.PI)*.6:0)}
+ if((acc+=dt)<.09)return;acc=0;
+ if(on&&P)send({type:'st',s:{x:P.p.x,z:P.p.z,yaw:P.yaw,hp:P.hp,hide:!!P.lock}});
+ else if(role=='s'&&P.hp<=0)send({type:'st',s:{hp:0}});
+ const s=Object.values(players).filter(p=>p.role=='s'),alive=s.filter(p=>p.hp>0).length,left=Math.max(0,300-(now&&Date.now()-t0)/1000|0);
+ ui.textContent=(role=='m'?'МОНСТР · спринт '+Math.ceil(spr)+' с':'ВЫЖИВШИЙ')+' · живы '+alive+'/'+s.length+' · '+(left/60|0)+':'+String(left%60).padStart(2,'0');
+ if(host){all({type:'players',players});if(!over&&(!alive||!left)){over=true;all({type:'end',text:alive?'Выжившие победили!':'Монстр победил!'})}}},33);
+})();
+</script>
 </body></html>
